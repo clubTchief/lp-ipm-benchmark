@@ -8,9 +8,9 @@ import java.util.Arrays;
 import java.util.stream.IntStream;
 
 /**
- * Low-level dense linear algebra kernels accelerated with Java 25 Vector API (SIMD/AVX2).
- * Uses a 4x2 register-tiled micro-kernel to keep all live vectors inside 16 AVX2 YMM registers
- * with zero L1 stack spilling.
+ * Low-level dense linear algebra kernels accelerated with the Java Vector API (SIMD).
+ * The normal-matrix kernel is a 3x3 register-tiled micro-kernel, which stays within
+ * the 16 AVX2 YMM registers.
  */
 public final class LinearAlgebra {
 
@@ -20,14 +20,14 @@ public final class LinearAlgebra {
     private LinearAlgebra() {}
 
     /**
-     * Packed, fused-scaling, cache-blocked, 4x2 register-tiled lower-triangle normal matrix:
+     * Packed, fused-scaling, cache-blocked, 3x3 register-tiled lower-triangle normal matrix:
      * M = (A * diag(d2)) * A^T + reg * I
      *
      * Register budget (AVX2, 16 YMM registers):
-     *   - 8 accumulators (c00..c31)
-     *   - 2 B vectors (b0, b1)
-     *   - 1-2 live A vectors (reused and released immediately)
-     * Total: ~11-12 live registers (zero register spill to L1 stack).
+     *   - 9 accumulators (3x3 tile)
+     *   - 3 B vectors
+     *   - 1 live A vector
+     * Total: 13 live registers.
      */
     public static void computeNormalMatrixLower(double[] aRaw, double[] d2,
                                                 double[] mRaw, int m, int n, double reg) {
@@ -36,7 +36,7 @@ public final class LinearAlgebra {
         final int threads = (m >= 256) ? Math.min(WORKER_THREADS, m / blockSize) : 1;
 
         if (threads == 1) {
-            fillNormalBlocksPacked4x2(aRaw, d2, mRaw, m, n, step, 0, m, reg);
+            fillNormalBlocksPacked3x3(aRaw, d2, mRaw, m, n, step, 0, m, reg);
             return;
         }
         // Equal-area split of the lower triangle; boundaries must stay multiples of blockSize
@@ -44,11 +44,11 @@ public final class LinearAlgebra {
             int r0 = (int) Math.round(m * Math.sqrt((double) t / threads) / blockSize) * blockSize;
             int r1 = t == threads - 1 ? m
                     : (int) Math.round(m * Math.sqrt((double) (t + 1) / threads) / blockSize) * blockSize;
-            fillNormalBlocksPacked4x2(aRaw, d2, mRaw, m, n, step, r0, r1, reg);
+            fillNormalBlocksPacked3x3(aRaw, d2, mRaw, m, n, step, r0, r1, reg);
         });
     }
 
-    private static void fillNormalBlocksPacked4x2(double[] aRaw, double[] d2, double[] mRaw,
+    private static void fillNormalBlocksPacked3x3(double[] aRaw, double[] d2, double[] mRaw,
                                                   int m, int n, int step,
                                                   int rowStart, int rowEnd, double reg) {
         final int blockI = 64;
