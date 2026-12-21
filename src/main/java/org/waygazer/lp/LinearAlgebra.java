@@ -17,6 +17,8 @@ public final class LinearAlgebra {
     private static final VectorSpecies<Double> SPECIES = DoubleVector.SPECIES_PREFERRED;
     private static final int WORKER_THREADS = Math.max(1, Integer.getInteger("tensor.threads", 2));
 
+    /** Columns of A per packed block in the normal-matrix kernel; override with -Dnormal.blockK. */
+    private static final int NORMAL_BLOCK_K = Math.max(8, Integer.getInteger("normal.blockK", 64));
     private static final ThreadLocal<PhaseStats> STATS = new ThreadLocal<>();
 
     private LinearAlgebra() {}
@@ -66,7 +68,7 @@ public final class LinearAlgebra {
                                                   int rowStart, int rowEnd, double reg) {
         final int blockI = 64;
         final int blockJ = 64;
-        final int blockK = 64;
+        final int blockK = NORMAL_BLOCK_K;
 
         // Tiny thread-local scratch buffers (32 KB each, L1/L2 resident)
         final double[] packA = new double[blockI * blockK];
