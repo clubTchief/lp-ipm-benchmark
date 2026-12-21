@@ -17,7 +17,20 @@ public final class LinearAlgebra {
     private static final VectorSpecies<Double> SPECIES = DoubleVector.SPECIES_PREFERRED;
     private static final int WORKER_THREADS = Math.max(1, Integer.getInteger("tensor.threads", 2));
 
+    private static final ThreadLocal<PhaseStats> STATS = new ThreadLocal<>();
+
     private LinearAlgebra() {}
+
+    /** Phase timers for the calling thread, or null when instrumentation is off. */
+    public static PhaseStats currentStats() {
+        return STATS.get();
+    }
+
+    /** Turns instrumentation on for the calling thread, or off when stats is null. */
+    public static void setStats(PhaseStats stats) {
+        if (stats == null) STATS.remove();
+        else STATS.set(stats);
+    }
 
     /**
      * Packed, fused-scaling, cache-blocked, 3x3 register-tiled lower-triangle normal matrix:
@@ -362,26 +375,73 @@ public final class LinearAlgebra {
         }
     }
 
+    /**
+     * Trailing update L[i][j] -= dot(L[i][pStart:pStop], L[j][pStart:pStop]) for rows
+     * [rowStart, rowEnd) and pStop <= j <= i, using 3x3 register tiles (13 live
+     * YMM registers: 9 accumulators, 3 column vectors, 1 row vector).
+     */
     private static void updateTrailingRows(double[] L, int m, int pStart, int pStop,
                                            int rowStart, int rowEnd, int step) {
         int pb = pStop - pStart;
-        int upper = pStart + SPECIES.loopBound(pb);
-        for (int i = rowStart; i < rowEnd; i++) {
-            int rowI = i * m;
-            for (int j = pStop; j <= i; j++) {
-                int rowJ = j * m;
-                DoubleVector acc = DoubleVector.zero(SPECIES);
-                int k = pStart;
-                for (; k < upper; k += step) {
-                    DoubleVector li = DoubleVector.fromArray(SPECIES, L, rowI + k);
-                    DoubleVector lj = DoubleVector.fromArray(SPECIES, L, rowJ + k);
-                    acc = li.fma(lj, acc);
+        int vecLen = SPECIES.loopBound(pb);
+        int i = rowStart;
+
+        for (; i + 2 < rowEnd; i += 3) {
+            int a0 = i * m + pStart, a1 = a0 + m, a2 = a1 + m;
+            int j = pStop;
+
+            // Full tiles: all three columns are at or left of the diagonal of row i
+            for (; j + 2 <= i; j += 3) {
+                int b0 = j * m + pStart, b1 = b0 + m, b2 = b1 + m;
+                DoubleVector c00 = DoubleVector.zero(SPECIES), c01 = c00, c02 = c00;
+                DoubleVector c10 = c00, c11 = c00, c12 = c00;
+                DoubleVector c20 = c00, c21 = c00, c22 = c00;
+
+                for (int k = 0; k < vecLen; k += step) {
+                    DoubleVector v0 = DoubleVector.fromArray(SPECIES, L, b0 + k);
+                    DoubleVector v1 = DoubleVector.fromArray(SPECIES, L, b1 + k);
+                    DoubleVector v2 = DoubleVector.fromArray(SPECIES, L, b2 + k);
+
+                    DoubleVector u = DoubleVector.fromArray(SPECIES, L, a0 + k);
+                    c00 = u.fma(v0, c00); c01 = u.fma(v1, c01); c02 = u.fma(v2, c02);
+                    u = DoubleVector.fromArray(SPECIES, L, a1 + k);
+                    c10 = u.fma(v0, c10); c11 = u.fma(v1, c11); c12 = u.fma(v2, c12);
+                    u = DoubleVector.fromArray(SPECIES, L, a2 + k);
+                    c20 = u.fma(v0, c20); c21 = u.fma(v1, c21); c22 = u.fma(v2, c22);
                 }
-                double sum = acc.reduceLanes(VectorOperators.ADD);
-                for (; k < pStop; k++) {
-                    sum += L[rowI + k] * L[rowJ + k];
+
+                double s00 = c00.reduceLanes(VectorOperators.ADD), s01 = c01.reduceLanes(VectorOperators.ADD);
+                double s02 = c02.reduceLanes(VectorOperators.ADD), s10 = c10.reduceLanes(VectorOperators.ADD);
+                double s11 = c11.reduceLanes(VectorOperators.ADD), s12 = c12.reduceLanes(VectorOperators.ADD);
+                double s20 = c20.reduceLanes(VectorOperators.ADD), s21 = c21.reduceLanes(VectorOperators.ADD);
+                double s22 = c22.reduceLanes(VectorOperators.ADD);
+
+                for (int k = vecLen; k < pb; k++) {
+                    double u0 = L[a0 + k], u1 = L[a1 + k], u2 = L[a2 + k];
+                    double v0 = L[b0 + k], v1 = L[b1 + k], v2 = L[b2 + k];
+                    s00 += u0 * v0; s01 += u0 * v1; s02 += u0 * v2;
+                    s10 += u1 * v0; s11 += u1 * v1; s12 += u1 * v2;
+                    s20 += u2 * v0; s21 += u2 * v1; s22 += u2 * v2;
                 }
-                L[rowI + j] -= sum;
+
+                int r0 = i * m + j, r1 = r0 + m, r2 = r1 + m;
+                L[r0] -= s00; L[r0 + 1] -= s01; L[r0 + 2] -= s02;
+                L[r1] -= s10; L[r1 + 1] -= s11; L[r1 + 2] -= s12;
+                L[r2] -= s20; L[r2 + 1] -= s21; L[r2 + 2] -= s22;
+            }
+
+            // Columns next to the diagonal, one dot product each
+            for (int r = i; r < i + 3; r++) {
+                for (int col = j; col <= r; col++) {
+                    L[r * m + col] -= dotAt(L, r * m + pStart, L, col * m + pStart, pb);
+                }
+            }
+        }
+
+        // Leftover rows
+        for (; i < rowEnd; i++) {
+            for (int col = pStop; col <= i; col++) {
+                L[i * m + col] -= dotAt(L, i * m + pStart, L, col * m + pStart, pb);
             }
         }
     }

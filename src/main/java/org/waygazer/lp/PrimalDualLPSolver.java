@@ -42,6 +42,7 @@ public final class PrimalDualLPSolver {
                                           boolean recordHistory) {
         int m = A.length;
         int n = c.length;
+        PhaseStats stats = currentStats();
 
         // Pack A once into a flat row-major Tensor2D (no A^T or PackedB needed)
         Tensor2D aTensor = new Tensor2D(m, n);
@@ -89,11 +90,20 @@ public final class PrimalDualLPSolver {
 
         for (int iter = 0; iter < maxIter; iter++) {
             // Residuals: rp = b - A*x, rd = c - A^T*y - s
+            long tMv = System.nanoTime();
             aTensor.matVecAdd(x, null, ax);
+            if (stats != null) {
+                stats.matVecNanos += System.nanoTime() - tMv;
+            }
             for (int i = 0; i < m; i++) {
                 rp[i] = b[i] - ax[i];
             }
+
+            long tMtv = System.nanoTime();
             aTensor.transposeMatVec(y, aty);
+            if (stats != null) {
+                stats.matTransposeVecNanos += System.nanoTime() - tMtv;
+            }
             for (int j = 0; j < n; j++) {
                 rd[j] = c[j] - aty[j] - s[j];
             }
@@ -123,10 +133,23 @@ public final class PrimalDualLPSolver {
             }
 
             // Symmetric lower-triangle normal matrix M = (A * D^2) * A^T + 1e-12 * I
+            long tNorm = System.nanoTime();
             computeNormalMatrixLower(aRaw, d2, mRaw, m, n, 1e-12);
-            if (!factorRegularized(mRaw, lFlat, m)) {
+            if (stats != null) {
+                stats.normalMatrixNanos += System.nanoTime() - tNorm;
+            }
+
+            long tChol = System.nanoTime();
+            boolean factored = factorRegularized(mRaw, lFlat, m);
+            if (stats != null) {
+                stats.choleskyNanos += System.nanoTime() - tChol;
+            }
+            if (!factored) {
                 return new Result(name, x, y, s, obj, iter, Status.NUMERICAL_FAILURE,
                         (System.nanoTime() - t0) / 1e6, history);
+            }
+            if (stats != null) {
+                stats.iterations++; // counts factorized iterations only
             }
 
             double sigma;
@@ -137,13 +160,13 @@ public final class PrimalDualLPSolver {
                 for (int j = 0; j < n; j++) {
                     rxs[j] = -x[j] * s[j] + sigmaMu;
                 }
-                solveNormalSystem(aTensor, lFlat, x, s, rp, rd, rxs, tmp, rhs, z, atdy, dx, dy, ds, m, n);
+                solveNormalSystem(aTensor, lFlat, x, s, rp, rd, rxs, tmp, rhs, z, atdy, dx, dy, ds, m, n, stats);
             } else {
                 // 1. Predictor (affine-scaling) step with sigma = 0
                 for (int j = 0; j < n; j++) {
                     rxs[j] = -x[j] * s[j];
                 }
-                solveNormalSystem(aTensor, lFlat, x, s, rp, rd, rxs, tmp, rhs, z, atdy, dxAff, dyAff, dsAff, m, n);
+                solveNormalSystem(aTensor, lFlat, x, s, rp, rd, rxs, tmp, rhs, z, atdy, dxAff, dyAff, dsAff, m, n, stats);
 
                 double alphaAffP = Math.min(1.0, maxStepRaw(x, dxAff));
                 double alphaAffD = Math.min(1.0, maxStepRaw(s, dsAff));
@@ -162,7 +185,7 @@ public final class PrimalDualLPSolver {
                 for (int j = 0; j < n; j++) {
                     rxs[j] = -x[j] * s[j] - dxAff[j] * dsAff[j] + sigmaMu;
                 }
-                solveNormalSystem(aTensor, lFlat, x, s, rp, rd, rxs, tmp, rhs, z, atdy, dx, dy, ds, m, n);
+                solveNormalSystem(aTensor, lFlat, x, s, rp, rd, rxs, tmp, rhs, z, atdy, dx, dy, ds, m, n, stats);
             }
 
             double alphaP = Math.min(1.0, eta * maxStepRaw(x, dx));
@@ -189,15 +212,28 @@ public final class PrimalDualLPSolver {
                                           double[] rp, double[] rd, double[] rxs,
                                           double[] tmp, double[] rhs, double[] z, double[] atdy,
                                           double[] dx, double[] dy, double[] ds,
-                                          int m, int n) {
+                                          int m, int n, PhaseStats stats) {
         // rhs = rp + A * ((x * rd - rxs) / s)
         for (int j = 0; j < n; j++) {
             tmp[j] = (x[j] * rd[j] - rxs[j]) / s[j];
         }
+        long tMv = System.nanoTime();
         aTensor.matVecAdd(tmp, rp, rhs);
+        if (stats != null) {
+            stats.matVecNanos += System.nanoTime() - tMv;
+        }
 
+        long tSolve = System.nanoTime();
         solveWithFactorFlat(lFlat, rhs, z, dy, m);
+        if (stats != null) {
+            stats.solveNanos += System.nanoTime() - tSolve;
+        }
+
+        long tMtv = System.nanoTime();
         aTensor.transposeMatVec(dy, atdy);
+        if (stats != null) {
+            stats.matTransposeVecNanos += System.nanoTime() - tMtv;
+        }
 
         for (int j = 0; j < n; j++) {
             ds[j] = rd[j] - atdy[j];

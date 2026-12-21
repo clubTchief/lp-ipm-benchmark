@@ -15,7 +15,7 @@ import java.util.Set;
 public class BenchmarkCli {
 
     public static void main(String[] args) throws IOException {
-        String sizesArg = "200x600,500x1500,1000x3000";
+        String sizesArg = "20x60,50x150,100x300";
         String solversArg = "karmarkar,basic_pd,mehrotra";
         double density = 1.0;
         int runs = 5;
@@ -24,6 +24,7 @@ public class BenchmarkCli {
         int maxIter = 500;
         double tol = 1e-8;
         String csvPath = null;
+        boolean phases = false;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -35,6 +36,7 @@ public class BenchmarkCli {
                 case "--seed" -> baseSeed = Long.parseLong(nextArg(args, ++i, "--seed"));
                 case "--max-iter" -> maxIter = Integer.parseInt(nextArg(args, ++i, "--max-iter"));
                 case "--tol" -> tol = Double.parseDouble(nextArg(args, ++i, "--tol"));
+                case "--phases" -> phases = true;
                 case "--csv" -> csvPath = nextArg(args, ++i, "--csv");
                 case "--help", "-h" -> {
                     System.out.println("""
@@ -48,6 +50,7 @@ public class BenchmarkCli {
                               --seed <long>      Base RNG seed (default: 42)
                               --max-iter <int>   Safety iteration cap (default: 500)
                               --tol <double>     Convergence tolerance (default: 1e-8)
+                              --phases           Print a per-phase timing table (basic_pd and mehrotra)
                               --csv <path>       Optional CSV path for the final run's trajectory (solved again, untimed)
                             """);
                     return;
@@ -76,6 +79,7 @@ public class BenchmarkCli {
         System.out.println("-----------+------------+------------+---------------+-----------+-------------");
 
         List<IterationRecord> lastCsvRecords = new ArrayList<>();
+        List<String> phaseRows = new ArrayList<>();
         List<String> solvers = enabledSolvers.stream()
                 .filter(s -> s.equals("karmarkar") || s.equals("basic_pd") || s.equals("mehrotra"))
                 .toList();
@@ -101,12 +105,23 @@ public class BenchmarkCli {
             int[] conv = new int[k];
             double[] maxDiff = new double[k];
 
+            PhaseStats[] stats = new PhaseStats[k];
+            for (int i = 0; i < k; i++) stats[i] = new PhaseStats();
+
             for (int r = 0; r < runs; r++) {
                 StandardLP lp = RandomLPGenerator.generate(m, n, density, baseSeed + r);
                 Result[] res = new Result[k];
                 for (int i = 0; i < k; i++) {
-                    res[i] = solve(solvers.get(i), lp, maxIter, tol, false);
+                    PhaseStats run = new PhaseStats();
+                    if (phases) LinearAlgebra.setStats(run);
+                    try {
+                        res[i] = solve(solvers.get(i), lp, maxIter, tol, false);
+                    } finally {
+                        LinearAlgebra.setStats(null);
+                    }
                     times[i][r] = res[i].totalMs();
+                    run.otherNanos = Math.max(0L, (long) (res[i].totalMs() * 1e6) - run.totalNanos());
+                    stats[i].addFrom(run);
                     if (res[i].converged()) {
                         conv[i]++;
                         iterSum[i] += res[i].iterations();
@@ -129,7 +144,19 @@ public class BenchmarkCli {
                 System.out.printf(Locale.ROOT, "%-10s | %-10s | %10s | %13.3f | %4d/%-4d | %12.1e%n",
                         label, solvers.get(i), formatAvgConvIter(iterSum[i], conv[i]), median(times[i]),
                         conv[i], runs, maxDiff[i]);
+                if (phases && !solvers.get(i).equals("karmarkar")) {
+                    phaseRows.add(phaseRows(label, solvers.get(i), stats[i], runs));
+                }
             }
+        }
+
+        if (!phaseRows.isEmpty()) {
+            System.out.println("\nPhase breakdown (mean per run)");
+            String header = String.format("%-10s | %-9s | %-6s | %9s | %9s | %9s | %9s | %9s | %9s | %9s | %6s",
+                    "Size", "Solver", "Unit", "Normal", "Cholesky", "Solve", "A*x", "A^T*y", "Other", "Total", "Iters");
+            System.out.println(header);
+            System.out.println("-".repeat(header.length()));
+            phaseRows.forEach(System.out::println);
         }
 
         if (csvPath != null && !lastCsvRecords.isEmpty()) {
@@ -137,6 +164,23 @@ public class BenchmarkCli {
             SolverModels.writeCsv(out, lastCsvRecords);
             System.out.println("\nWrote final run trajectory to " + out.toAbsolutePath());
         }
+    }
+
+    /** Two table rows for one solver: milliseconds, then share of the total. */
+    private static String phaseRows(String size, String solver, PhaseStats p, int runs) {
+        long[] nanos = {p.normalMatrixNanos, p.choleskyNanos, p.solveNanos, p.matVecNanos,
+                p.matTransposeVecNanos, p.otherNanos, p.totalNanos()};
+        double total = Math.max(1.0, p.totalNanos());
+
+        StringBuilder ms = new StringBuilder(String.format("%-10s | %-9s | %-6s", size, solver, "ms"));
+        StringBuilder pct = new StringBuilder(String.format("%-10s | %-9s | %-6s", "", "", "%"));
+        for (long t : nanos) {
+            ms.append(String.format(Locale.ROOT, " | %9.1f", PhaseStats.nanosToMs(t) / runs));
+            pct.append(String.format(Locale.ROOT, " | %9.1f", 100.0 * t / total));
+        }
+        ms.append(String.format(Locale.ROOT, " | %6.1f", (double) p.iterations / runs));
+        pct.append(" |");
+        return ms + System.lineSeparator() + pct;
     }
 
     private static Result solve(String solver, StandardLP lp, int maxIter, double tol, boolean history) {
