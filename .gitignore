@@ -1,0 +1,8 @@
+target/
+cp.txt
+*.csv
+*.class
+*.log
+.idea/
+.vscode/
+*.iml

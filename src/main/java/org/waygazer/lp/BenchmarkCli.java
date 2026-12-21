@@ -1,0 +1,179 @@
+package org.waygazer.lp;
+
+import org.waygazer.lp.SolverModels.IterationRecord;
+import org.waygazer.lp.SolverModels.Result;
+import org.waygazer.lp.SolverModels.StandardLP;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+public class BenchmarkCli {
+
+    public static void main(String[] args) throws IOException {
+        String sizesArg = "200x600,500x1500,1000x3000";
+        String solversArg = "karmarkar,basic_pd,mehrotra";
+        double density = 1.0;
+        int runs = 5;
+        int warmup = 20;
+        long baseSeed = 42L;
+        int maxIter = 500;
+        double tol = 1e-8;
+        String csvPath = null;
+
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "--sizes" -> sizesArg = nextArg(args, ++i, "--sizes");
+                case "--solvers" -> solversArg = nextArg(args, ++i, "--solvers");
+                case "--density" -> density = Double.parseDouble(nextArg(args, ++i, "--density"));
+                case "--runs" -> runs = Integer.parseInt(nextArg(args, ++i, "--runs"));
+                case "--warmup" -> warmup = Integer.parseInt(nextArg(args, ++i, "--warmup"));
+                case "--seed" -> baseSeed = Long.parseLong(nextArg(args, ++i, "--seed"));
+                case "--max-iter" -> maxIter = Integer.parseInt(nextArg(args, ++i, "--max-iter"));
+                case "--tol" -> tol = Double.parseDouble(nextArg(args, ++i, "--tol"));
+                case "--csv" -> csvPath = nextArg(args, ++i, "--csv");
+                case "--help", "-h" -> {
+                    System.out.println("""
+                            Usage: mvn exec:exec -Dexec.args="[options]"
+                              --sizes <list>     Comma-separated mxn sizes (default: 20x60,50x150,100x300)
+                              --solvers <list>   Comma-separated solvers: karmarkar,basic_pd,mehrotra
+                                                 (default: karmarkar,basic_pd,mehrotra)
+                              --density <double> Non-zero fraction in A (default: 1.0)
+                              --runs <int>       Timed runs per size (default: 5)
+                              --warmup <int>     Warmup runs before timing (default: 20)
+                              --seed <long>      Base RNG seed (default: 42)
+                              --max-iter <int>   Safety iteration cap (default: 500)
+                              --tol <double>     Convergence tolerance (default: 1e-8)
+                              --csv <path>       Optional CSV path for the final run's trajectory (solved again, untimed)
+                            """);
+                    return;
+                }
+                default -> System.err.println("Ignoring unknown argument: " + args[i]);
+            }
+        }
+
+        Set<String> enabledSolvers = parseSolvers(solversArg);
+        boolean runKarmarkar = enabledSolvers.contains("karmarkar");
+        boolean runBasicPd = enabledSolvers.contains("basic_pd");
+        boolean runMehrotra = enabledSolvers.contains("mehrotra");
+
+        if (!runKarmarkar && !runBasicPd && !runMehrotra) {
+            throw new IllegalArgumentException(
+                    "No valid solvers selected in --solvers " + solversArg
+                            + " (valid: karmarkar, basic_pd, mehrotra)");
+        }
+
+        String[] sizeTokens = sizesArg.split(",");
+
+        System.out.printf("LP Benchmark Sweep | solvers=%s | density=%.2f | runs=%d | warmup=%d | tol=%.1e%n%n",
+                String.join(",", enabledSolvers), density, runs, warmup, tol);
+        System.out.printf("%-10s | %-10s | %10s | %13s | %9s | %12s%n",
+                "Size", "Solver", "Conv Iter", "Med Time (ms)", "Converged", "Max Obj Diff");
+        System.out.println("-----------+------------+------------+---------------+-----------+-------------");
+
+        List<IterationRecord> lastCsvRecords = new ArrayList<>();
+        List<String> solvers = enabledSolvers.stream()
+                .filter(s -> s.equals("karmarkar") || s.equals("basic_pd") || s.equals("mehrotra"))
+                .toList();
+        // Objectives are compared with mehrotra when enabled, else with the first solver
+        int ref = Math.max(0, solvers.indexOf("mehrotra"));
+
+        for (String token : sizeTokens) {
+            String[] dims = token.trim().toLowerCase(Locale.ROOT).split("x");
+            int m = Integer.parseInt(dims[0]);
+            int n = Integer.parseInt(dims[1]);
+            String label = m + "x" + n;
+
+            if (warmup > 0) {
+                StandardLP warmLp = RandomLPGenerator.generate(m, n, density, baseSeed);
+                for (int w = 0; w < warmup; w++) {
+                    for (String s : solvers) solve(s, warmLp, maxIter, tol, false);
+                }
+            }
+
+            int k = solvers.size();
+            double[][] times = new double[k][runs];
+            long[] iterSum = new long[k];
+            int[] conv = new int[k];
+            double[] maxDiff = new double[k];
+
+            for (int r = 0; r < runs; r++) {
+                StandardLP lp = RandomLPGenerator.generate(m, n, density, baseSeed + r);
+                Result[] res = new Result[k];
+                for (int i = 0; i < k; i++) {
+                    res[i] = solve(solvers.get(i), lp, maxIter, tol, false);
+                    times[i][r] = res[i].totalMs();
+                    if (res[i].converged()) {
+                        conv[i]++;
+                        iterSum[i] += res[i].iterations();
+                    }
+                }
+                for (int i = 0; i < k; i++) {
+                    if (res[i].converged() && res[ref].converged()) {
+                        double diff = Math.abs(res[i].objective() - res[ref].objective())
+                                / (1.0 + Math.abs(res[ref].objective()));
+                        maxDiff[i] = Math.max(maxDiff[i], diff);
+                    }
+                }
+                if (csvPath != null && r == runs - 1) {
+                    lastCsvRecords.clear();
+                    for (String s : solvers) lastCsvRecords.addAll(solve(s, lp, maxIter, tol, true).history());
+                }
+            }
+
+            for (int i = 0; i < k; i++) {
+                System.out.printf(Locale.ROOT, "%-10s | %-10s | %10s | %13.3f | %4d/%-4d | %12.1e%n",
+                        label, solvers.get(i), formatAvgConvIter(iterSum[i], conv[i]), median(times[i]),
+                        conv[i], runs, maxDiff[i]);
+            }
+        }
+
+        if (csvPath != null && !lastCsvRecords.isEmpty()) {
+            Path out = Path.of(csvPath);
+            SolverModels.writeCsv(out, lastCsvRecords);
+            System.out.println("\nWrote final run trajectory to " + out.toAbsolutePath());
+        }
+    }
+
+    private static Result solve(String solver, StandardLP lp, int maxIter, double tol, boolean history) {
+        return switch (solver) {
+            case "karmarkar" -> KarmarkarSolver.solveStandardForm(lp.A(), lp.b(), lp.c(), maxIter, tol, history);
+            case "basic_pd" -> PrimalDualLPSolver.solveBasicPD(lp.A(), lp.b(), lp.c(), maxIter, tol, history);
+            case "mehrotra" -> PrimalDualLPSolver.solveMehrotra(lp.A(), lp.b(), lp.c(), maxIter, tol, history);
+            default -> throw new IllegalArgumentException("Unknown solver: " + solver);
+        };
+    }
+
+    private static double median(double[] values) {
+        double[] sorted = values.clone();
+        java.util.Arrays.sort(sorted);
+        int mid = sorted.length / 2;
+        return sorted.length % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2.0;
+    }
+
+    private static Set<String> parseSolvers(String solversArg) {
+        Set<String> selected = new LinkedHashSet<>();
+        for (String token : solversArg.split(",")) {
+            String name = token.trim().toLowerCase(Locale.ROOT);
+            if (!name.isEmpty()) {
+                selected.add(name);
+            }
+        }
+        return selected;
+    }
+
+    private static String formatAvgConvIter(long iterSum, int convCount) {
+        return convCount == 0 ? "-" : String.format(Locale.ROOT, "%.1f", (double) iterSum / convCount);
+    }
+
+    private static String nextArg(String[] args, int index, String flag) {
+        if (index >= args.length) {
+            throw new IllegalArgumentException("Missing value for " + flag);
+        }
+        return args[index];
+    }
+}
