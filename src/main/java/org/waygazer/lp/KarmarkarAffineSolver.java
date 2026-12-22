@@ -11,135 +11,15 @@ import java.util.List;
 import static org.waygazer.lp.LinearAlgebra.*;
 
 /**
- * Two related solvers:
- *  1. {@link #solveCanonical}: Karmarkar-style projective scaling on canonical form
- *       min c^T x  s.t.  Ax = 0, sum(x) = 1, x >= 0
- *     (assumes the optimal value is 0).
- *  2. {@link #solveStandardForm}: primal affine scaling (Dikin) with a Big-M artificial
- *     variable for min c^T x  s.t.  Ax = b, x >= 0. Reported as "karmarkar" in benchmarks,
- *     but it is not Karmarkar's projective algorithm.
+ * Primal affine scaling (Dikin) with a Big-M artificial variable for
+ *   min c^T x  s.t.  Ax = b, x >= 0.
+ * Each iteration rescales the variables around the current point and steps along the
+ * scaled steepest-descent direction. This is not Karmarkar's projective algorithm;
+ * see {@link KarmarkarProjectiveSolver} for that. Reported as "affine" in benchmarks.
  */
-public final class KarmarkarSolver {
+public final class KarmarkarAffineSolver {
 
-    private KarmarkarSolver() {}
-
-    /**
-     * Classic Karmarkar projective scaling on canonical form:
-     *   min c^T x  s.t.  A x = 0, 1^T x = 1, x >= 0
-     * with strictly feasible center x0 = (1/n, ..., 1/n).
-     */
-    public static Result solveCanonical(double[][] A, double[] c, int maxIter, double tol, double alpha) {
-        int m = A.length;
-        int n = c.length;
-        int rows = m + 1;
-
-        double[] x = new double[n];
-        Arrays.fill(x, 1.0 / n);
-
-        // Inscribed sphere radius on the n-simplex
-        double r = 1.0 / Math.sqrt((double) n * (n - 1));
-        double stepRadius = alpha * r;
-
-        // Reusable Tensor2D and flat Cholesky workspace
-        Tensor2D bTensor = new Tensor2D(rows, n);
-        Tensor2D btTensor = new Tensor2D(n, rows);
-        Tensor2D bbtTensor = new Tensor2D(rows, rows);
-        double[] bRaw = bTensor.raw();
-        double[] btRaw = btTensor.raw();
-        double[] bbtRaw = bbtTensor.raw();
-        double[] lFlat = new double[rows * rows];
-
-        double[] cHat = new double[n];
-        double[] bc = new double[rows];
-        double[] z = new double[rows];
-        double[] lam = new double[rows];
-        double[] btLam = new double[n];
-        double[] cp = new double[n];
-        double[] rp = new double[m];
-
-        List<IterationRecord> history = new ArrayList<>();
-        long t0 = System.nanoTime();
-
-        for (int iter = 0; iter < maxIter; iter++) {
-            double obj = dot(c, x);
-            double elapsedMs = (System.nanoTime() - t0) / 1e6;
-
-            for (int i = 0; i < m; i++) {
-                double sum = 0.0;
-                for (int j = 0; j < n; j++) sum += A[i][j] * x[j];
-                rp[i] = sum;
-            }
-            double rpNorm = norm2(rp);
-
-            if (Math.abs(obj) < tol) {
-                history.add(new IterationRecord("karmarkar_canonical", iter, obj, Math.abs(obj),
-                        rpNorm, Double.NaN, 0.0, Double.NaN, Double.NaN, elapsedMs, x.clone()));
-                return new Result("karmarkar_canonical", x, new double[m], new double[n], obj, iter, Status.OPTIMAL, elapsedMs, history);
-            }
-
-            // Build B = [ A * D_k ; 1^T ] and B^T into flat Tensor2D buffers
-            for (int i = 0; i < m; i++) {
-                int rowOff = i * n;
-                for (int j = 0; j < n; j++) {
-                    double v = A[i][j] * x[j];
-                    bRaw[rowOff + j] = v;
-                    btRaw[j * rows + i] = v;
-                }
-            }
-            int lastRowOff = m * n;
-            for (int j = 0; j < n; j++) {
-                bRaw[lastRowOff + j] = 1.0;
-                btRaw[j * rows + m] = 1.0;
-            }
-
-            for (int j = 0; j < n; j++) {
-                cHat[j] = x[j] * c[j];
-            }
-
-            // B * B^T via Tensor2D SIMD matMul
-            bTensor.matMul(btTensor, bbtTensor);
-            for (int i = 0; i < rows; i++) {
-                bbtRaw[i * rows + i] += 1e-12;
-            }
-            if (!factorRegularized(bbtRaw, lFlat, rows)) {
-                return new Result("karmarkar_canonical", x, new double[m], new double[n], obj, iter,
-                        Status.NUMERICAL_FAILURE, (System.nanoTime() - t0) / 1e6, history);
-            }
-
-            // Project cHat onto null(B): cp = cHat - B^T (B B^T)^-1 B cHat
-            bTensor.matVecAdd(cHat, null, bc);
-            solveWithFactorFlat(lFlat, bc, z, lam, rows);
-            bTensor.transposeMatVec(lam, btLam);
-
-            for (int j = 0; j < n; j++) {
-                cp[j] = cHat[j] - btLam[j];
-            }
-            double cpNorm = norm2(cp);
-            if (cpNorm < 1e-14) {
-                history.add(new IterationRecord("karmarkar_canonical", iter, obj, Math.abs(obj),
-                        rpNorm, Double.NaN, 0.0, Double.NaN, Double.NaN, elapsedMs, x.clone()));
-                return new Result("karmarkar_canonical", x, new double[m], new double[n], obj, iter, Status.STALLED, elapsedMs, history);
-            }
-
-            double[] xNext = new double[n];
-            double denom = 0.0;
-            for (int j = 0; j < n; j++) {
-                double xPrime = (1.0 / n) - stepRadius * (cp[j] / cpNorm);
-                xNext[j] = x[j] * Math.max(xPrime, 1e-15);
-                denom += xNext[j];
-            }
-            for (int j = 0; j < n; j++) {
-                xNext[j] /= denom;
-            }
-
-            history.add(new IterationRecord("karmarkar_canonical", iter, obj, Math.abs(obj),
-                    rpNorm, Double.NaN, stepRadius, Double.NaN, Double.NaN, elapsedMs, x.clone()));
-            x = xNext;
-        }
-
-        double totalMs = (System.nanoTime() - t0) / 1e6;
-        return new Result("karmarkar_canonical", x, new double[m], new double[n], dot(c, x), maxIter, Status.ITERATION_LIMIT, totalMs, history);
-    }
+    private KarmarkarAffineSolver() {}
 
     /** Primal affine scaling on standard form: min c^T x s.t. Ax = b, x >= 0. */
     public static Result solveStandardForm(double[][] A, double[] b, double[] c, int maxIter, double tol) {
@@ -273,7 +153,7 @@ public final class KarmarkarSolver {
             }
 
             if (recordHistory) {
-                history.add(new IterationRecord("karmarkar", iter, obj, mu, rpNorm, rdNorm, alpha,
+                history.add(new IterationRecord("affine", iter, obj, mu, rpNorm, rdNorm, alpha,
                         Double.NaN, Double.NaN, (System.nanoTime() - t0) / 1e6, Arrays.copyOf(x, n)));
             }
             if (status != null) {
@@ -293,7 +173,7 @@ public final class KarmarkarSolver {
         double totalMs = (System.nanoTime() - t0) / 1e6;
         int n = c.length;
         double[] xOrig = Arrays.copyOf(x, n);
-        return new Result("karmarkar", xOrig, y.clone(), Arrays.copyOf(rDual, n), dot(c, xOrig),
+        return new Result("affine", xOrig, y.clone(), Arrays.copyOf(rDual, n), dot(c, xOrig),
                 iter, status, totalMs, history);
     }
 }

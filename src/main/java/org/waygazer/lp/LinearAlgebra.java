@@ -19,6 +19,10 @@ public final class LinearAlgebra {
 
     /** Columns of A per packed block in the normal-matrix kernel; override with -Dnormal.blockK. */
     private static final int NORMAL_BLOCK_K = Math.max(8, Integer.getInteger("normal.blockK", 64));
+    /** Loop order of the normal-matrix kernel; -Dnormal.packOnce=false restores the old one. */
+    private static final boolean PACK_ONCE =
+            Boolean.parseBoolean(System.getProperty("normal.packOnce", "true"));
+
     private static final ThreadLocal<PhaseStats> STATS = new ThreadLocal<>();
 
     private LinearAlgebra() {}
@@ -50,6 +54,10 @@ public final class LinearAlgebra {
         final int blockSize = 64;
         final int threads = (m >= 256) ? Math.min(WORKER_THREADS, m / blockSize) : 1;
 
+        if (PACK_ONCE) {
+            fillNormalPackOnce(aRaw, d2, mRaw, m, n, step, threads, reg);
+            return;
+        }
         if (threads == 1) {
             fillNormalBlocksPacked3x3(aRaw, d2, mRaw, m, n, step, 0, m, reg);
             return;
@@ -114,138 +122,7 @@ public final class LinearAlgebra {
                         System.arraycopy(aRaw, (j0 + jj) * n + k0, packB, jj * blockK, kLen);
                     }
 
-                    int ii = 0;
-                    // 3x3 register-tiled micro-kernel over contiguous packA & packB
-                    // Register budget (AVX2, 16 YMM): 9 acc + 3 B + 1 A = 13 live regs (spill-free)
-                    {
-                        for (; ii + 2 < iLen; ii += 3) {
-                            int pA0 = ii * blockK;
-                            int pA1 = (ii + 1) * blockK;
-                            int pA2 = (ii + 2) * blockK;
-
-                            int mI0 = (i0 + ii) * m;
-                            int mI1 = (i0 + ii + 1) * m;
-                            int mI2 = (i0 + ii + 2) * m;
-
-                            // On the diagonal block, the 3x3 tiles stop where all
-                            // three rows are still inside the lower triangle
-                            int full = diagBlock ? (ii + 1) / 3 * 3 : jLen;
-                            int jj = 0;
-                            for (; jj + 2 < full; jj += 3) {
-                                int pB0 = jj * blockK;
-                                int pB1 = (jj + 1) * blockK;
-                                int pB2 = (jj + 2) * blockK;
-
-                                DoubleVector c00 = DoubleVector.zero(SPECIES);
-                                DoubleVector c01 = DoubleVector.zero(SPECIES);
-                                DoubleVector c02 = DoubleVector.zero(SPECIES);
-                                DoubleVector c10 = DoubleVector.zero(SPECIES);
-                                DoubleVector c11 = DoubleVector.zero(SPECIES);
-                                DoubleVector c12 = DoubleVector.zero(SPECIES);
-                                DoubleVector c20 = DoubleVector.zero(SPECIES);
-                                DoubleVector c21 = DoubleVector.zero(SPECIES);
-                                DoubleVector c22 = DoubleVector.zero(SPECIES);
-
-                                int kk = 0;
-                                for (; kk < kUpper; kk += step) {
-                                    DoubleVector b0 = DoubleVector.fromArray(SPECIES, packB, pB0 + kk);
-                                    DoubleVector b1 = DoubleVector.fromArray(SPECIES, packB, pB1 + kk);
-                                    DoubleVector b2 = DoubleVector.fromArray(SPECIES, packB, pB2 + kk);
-
-                                    DoubleVector a = DoubleVector.fromArray(SPECIES, packA, pA0 + kk);
-                                    c00 = a.fma(b0, c00);
-                                    c01 = a.fma(b1, c01);
-                                    c02 = a.fma(b2, c02);
-
-                                    a = DoubleVector.fromArray(SPECIES, packA, pA1 + kk);
-                                    c10 = a.fma(b0, c10);
-                                    c11 = a.fma(b1, c11);
-                                    c12 = a.fma(b2, c12);
-
-                                    a = DoubleVector.fromArray(SPECIES, packA, pA2 + kk);
-                                    c20 = a.fma(b0, c20);
-                                    c21 = a.fma(b1, c21);
-                                    c22 = a.fma(b2, c22);
-                                }
-
-                                double s00 = c00.reduceLanes(VectorOperators.ADD);
-                                double s01 = c01.reduceLanes(VectorOperators.ADD);
-                                double s02 = c02.reduceLanes(VectorOperators.ADD);
-                                double s10 = c10.reduceLanes(VectorOperators.ADD);
-                                double s11 = c11.reduceLanes(VectorOperators.ADD);
-                                double s12 = c12.reduceLanes(VectorOperators.ADD);
-                                double s20 = c20.reduceLanes(VectorOperators.ADD);
-                                double s21 = c21.reduceLanes(VectorOperators.ADD);
-                                double s22 = c22.reduceLanes(VectorOperators.ADD);
-
-                                for (; kk < kLen; kk++) {
-                                    double b0s = packB[pB0 + kk];
-                                    double b1s = packB[pB1 + kk];
-                                    double b2s = packB[pB2 + kk];
-                                    double a0s = packA[pA0 + kk];
-                                    double a1s = packA[pA1 + kk];
-                                    double a2s = packA[pA2 + kk];
-                                    s00 += a0s * b0s; s01 += a0s * b1s; s02 += a0s * b2s;
-                                    s10 += a1s * b0s; s11 += a1s * b1s; s12 += a1s * b2s;
-                                    s20 += a2s * b0s; s21 += a2s * b1s; s22 += a2s * b2s;
-                                }
-
-                                int col = j0 + jj;
-                                mRaw[mI0 + col] += s00; mRaw[mI0 + col + 1] += s01; mRaw[mI0 + col + 2] += s02;
-                                mRaw[mI1 + col] += s10; mRaw[mI1 + col + 1] += s11; mRaw[mI1 + col + 2] += s12;
-                                mRaw[mI2 + col] += s20; mRaw[mI2 + col + 1] += s21; mRaw[mI2 + col + 2] += s22;
-                            }
-
-                            if (diagBlock) {
-                                for (int r = 0; r < 3; r++) {
-                                    for (int col = jj; col <= ii + r; col++) {
-                                        mRaw[(i0 + ii + r) * m + j0 + col] +=
-                                                dotAt(packA, (ii + r) * blockK, packB, col * blockK, kLen);
-                                    }
-                                }
-                                continue;
-                            }
-
-                            // Trailing 1-2 columns for this 3-row band
-                            for (; jj < jLen; jj++) {
-                                int pB = jj * blockK;
-                                DoubleVector c0 = DoubleVector.zero(SPECIES);
-                                DoubleVector c1 = DoubleVector.zero(SPECIES);
-                                DoubleVector c2 = DoubleVector.zero(SPECIES);
-
-                                int kk = 0;
-                                for (; kk < kUpper; kk += step) {
-                                    DoubleVector b = DoubleVector.fromArray(SPECIES, packB, pB + kk);
-                                    c0 = DoubleVector.fromArray(SPECIES, packA, pA0 + kk).fma(b, c0);
-                                    c1 = DoubleVector.fromArray(SPECIES, packA, pA1 + kk).fma(b, c1);
-                                    c2 = DoubleVector.fromArray(SPECIES, packA, pA2 + kk).fma(b, c2);
-                                }
-                                double s0 = c0.reduceLanes(VectorOperators.ADD);
-                                double s1 = c1.reduceLanes(VectorOperators.ADD);
-                                double s2 = c2.reduceLanes(VectorOperators.ADD);
-                                for (; kk < kLen; kk++) {
-                                    double b = packB[pB + kk];
-                                    s0 += packA[pA0 + kk] * b;
-                                    s1 += packA[pA1 + kk] * b;
-                                    s2 += packA[pA2 + kk] * b;
-                                }
-                                int col = j0 + jj;
-                                mRaw[mI0 + col] += s0;
-                                mRaw[mI1 + col] += s1;
-                                mRaw[mI2 + col] += s2;
-                            }
-                        }
-                    }
-
-                    // Diagonal block (or remaining 1-3 trailing rows)
-                    for (; ii < iLen; ii++) {
-                        int pA = ii * blockK;
-                        int mI = (i0 + ii) * m;
-                        int colLimit = diagBlock ? (ii + 1) : jLen;
-                        for (int jj = 0; jj < colLimit; jj++) {
-                            mRaw[mI + j0 + jj] += dotAt(packA, pA, packB, jj * blockK, kLen);
-                        }
-                    }
+                    multiplyTile(packA, 0, packB, 0, mRaw, m, i0, j0, iLen, jLen, kLen, step, blockK, diagBlock);
                 }
             }
 
@@ -253,6 +130,201 @@ public final class LinearAlgebra {
             for (int i = i0; i < iEnd; i++) {
                 mRaw[i * m + i] += reg;
             }
+        }
+    }
+
+    /**
+     * Adds one 64x64 tile of A_scaled * A^T to M over kLen columns. Row ii of the tile
+     * starts at aBase + ii * blockK in packA, row jj at bBase + jj * blockK in packB.
+     */
+    private static void multiplyTile(double[] packA, int aBase, double[] packB, int bBase,
+                                     double[] mRaw, int m, int i0, int j0, int iLen, int jLen,
+                                     int kLen, int step, int blockK, boolean diagBlock) {
+        final int kUpper = SPECIES.loopBound(kLen);
+        int ii = 0;
+        // 3x3 register-tiled micro-kernel over contiguous packA & packB
+        // Register budget (AVX2, 16 YMM): 9 acc + 3 B + 1 A = 13 live regs (spill-free)
+        {
+            for (; ii + 2 < iLen; ii += 3) {
+                int pA0 = aBase + ii * blockK;
+                int pA1 = aBase + (ii + 1) * blockK;
+                int pA2 = aBase + (ii + 2) * blockK;
+
+                int mI0 = (i0 + ii) * m;
+                int mI1 = (i0 + ii + 1) * m;
+                int mI2 = (i0 + ii + 2) * m;
+
+                // On the diagonal block, the 3x3 tiles stop where all
+                // three rows are still inside the lower triangle
+                int full = diagBlock ? (ii + 1) / 3 * 3 : jLen;
+                int jj = 0;
+                for (; jj + 2 < full; jj += 3) {
+                    int pB0 = bBase + jj * blockK;
+                    int pB1 = bBase + (jj + 1) * blockK;
+                    int pB2 = bBase + (jj + 2) * blockK;
+
+                    DoubleVector c00 = DoubleVector.zero(SPECIES);
+                    DoubleVector c01 = DoubleVector.zero(SPECIES);
+                    DoubleVector c02 = DoubleVector.zero(SPECIES);
+                    DoubleVector c10 = DoubleVector.zero(SPECIES);
+                    DoubleVector c11 = DoubleVector.zero(SPECIES);
+                    DoubleVector c12 = DoubleVector.zero(SPECIES);
+                    DoubleVector c20 = DoubleVector.zero(SPECIES);
+                    DoubleVector c21 = DoubleVector.zero(SPECIES);
+                    DoubleVector c22 = DoubleVector.zero(SPECIES);
+
+                    int kk = 0;
+                    for (; kk < kUpper; kk += step) {
+                        DoubleVector b0 = DoubleVector.fromArray(SPECIES, packB, pB0 + kk);
+                        DoubleVector b1 = DoubleVector.fromArray(SPECIES, packB, pB1 + kk);
+                        DoubleVector b2 = DoubleVector.fromArray(SPECIES, packB, pB2 + kk);
+
+                        DoubleVector a = DoubleVector.fromArray(SPECIES, packA, pA0 + kk);
+                        c00 = a.fma(b0, c00);
+                        c01 = a.fma(b1, c01);
+                        c02 = a.fma(b2, c02);
+
+                        a = DoubleVector.fromArray(SPECIES, packA, pA1 + kk);
+                        c10 = a.fma(b0, c10);
+                        c11 = a.fma(b1, c11);
+                        c12 = a.fma(b2, c12);
+
+                        a = DoubleVector.fromArray(SPECIES, packA, pA2 + kk);
+                        c20 = a.fma(b0, c20);
+                        c21 = a.fma(b1, c21);
+                        c22 = a.fma(b2, c22);
+                    }
+
+                    double s00 = c00.reduceLanes(VectorOperators.ADD);
+                    double s01 = c01.reduceLanes(VectorOperators.ADD);
+                    double s02 = c02.reduceLanes(VectorOperators.ADD);
+                    double s10 = c10.reduceLanes(VectorOperators.ADD);
+                    double s11 = c11.reduceLanes(VectorOperators.ADD);
+                    double s12 = c12.reduceLanes(VectorOperators.ADD);
+                    double s20 = c20.reduceLanes(VectorOperators.ADD);
+                    double s21 = c21.reduceLanes(VectorOperators.ADD);
+                    double s22 = c22.reduceLanes(VectorOperators.ADD);
+
+                    for (; kk < kLen; kk++) {
+                        double b0s = packB[pB0 + kk];
+                        double b1s = packB[pB1 + kk];
+                        double b2s = packB[pB2 + kk];
+                        double a0s = packA[pA0 + kk];
+                        double a1s = packA[pA1 + kk];
+                        double a2s = packA[pA2 + kk];
+                        s00 += a0s * b0s; s01 += a0s * b1s; s02 += a0s * b2s;
+                        s10 += a1s * b0s; s11 += a1s * b1s; s12 += a1s * b2s;
+                        s20 += a2s * b0s; s21 += a2s * b1s; s22 += a2s * b2s;
+                    }
+
+                    int col = j0 + jj;
+                    mRaw[mI0 + col] += s00; mRaw[mI0 + col + 1] += s01; mRaw[mI0 + col + 2] += s02;
+                    mRaw[mI1 + col] += s10; mRaw[mI1 + col + 1] += s11; mRaw[mI1 + col + 2] += s12;
+                    mRaw[mI2 + col] += s20; mRaw[mI2 + col + 1] += s21; mRaw[mI2 + col + 2] += s22;
+                }
+
+                if (diagBlock) {
+                    for (int r = 0; r < 3; r++) {
+                        for (int col = jj; col <= ii + r; col++) {
+                            mRaw[(i0 + ii + r) * m + j0 + col] +=
+                                    dotAt(packA, aBase + (ii + r) * blockK, packB, bBase + col * blockK, kLen);
+                        }
+                    }
+                    continue;
+                }
+
+                // Trailing 1-2 columns for this 3-row band
+                for (; jj < jLen; jj++) {
+                    int pB = bBase + jj * blockK;
+                    DoubleVector c0 = DoubleVector.zero(SPECIES);
+                    DoubleVector c1 = DoubleVector.zero(SPECIES);
+                    DoubleVector c2 = DoubleVector.zero(SPECIES);
+
+                    int kk = 0;
+                    for (; kk < kUpper; kk += step) {
+                        DoubleVector b = DoubleVector.fromArray(SPECIES, packB, pB + kk);
+                        c0 = DoubleVector.fromArray(SPECIES, packA, pA0 + kk).fma(b, c0);
+                        c1 = DoubleVector.fromArray(SPECIES, packA, pA1 + kk).fma(b, c1);
+                        c2 = DoubleVector.fromArray(SPECIES, packA, pA2 + kk).fma(b, c2);
+                    }
+                    double s0 = c0.reduceLanes(VectorOperators.ADD);
+                    double s1 = c1.reduceLanes(VectorOperators.ADD);
+                    double s2 = c2.reduceLanes(VectorOperators.ADD);
+                    for (; kk < kLen; kk++) {
+                        double b = packB[pB + kk];
+                        s0 += packA[pA0 + kk] * b;
+                        s1 += packA[pA1 + kk] * b;
+                        s2 += packA[pA2 + kk] * b;
+                    }
+                    int col = j0 + jj;
+                    mRaw[mI0 + col] += s0;
+                    mRaw[mI1 + col] += s1;
+                    mRaw[mI2 + col] += s2;
+                }
+            }
+        }
+
+        // Diagonal block (or remaining 1-3 trailing rows)
+        for (; ii < iLen; ii++) {
+            int pA = aBase + ii * blockK;
+            int mI = (i0 + ii) * m;
+            int colLimit = diagBlock ? (ii + 1) : jLen;
+            for (int jj = 0; jj < colLimit; jj++) {
+                mRaw[mI + j0 + jj] += dotAt(packA, pA, packB, bBase + jj * blockK, kLen);
+            }
+        }
+    }
+
+    /**
+     * Same result as fillNormalBlocksPacked3x3, with k0 as the outer loop: every block of A
+     * is packed once per k0 into buffers shared by all i/j tiles and all threads.
+     */
+    private static void fillNormalPackOnce(double[] aRaw, double[] d2, double[] mRaw,
+                                           int m, int n, int step, int threads, double reg) {
+        final int blockSize = 64;
+        final int blockK = NORMAL_BLOCK_K;
+        final double[] packA = new double[m * blockK]; // scaled by d2
+        final double[] packB = new double[m * blockK]; // unscaled
+
+        for (int i = 0; i < m; i++) {
+            Arrays.fill(mRaw, i * m, i * m + i + 1, 0.0);
+        }
+
+        for (int start = 0; start < n; start += blockK) {
+            final int k0 = start;
+            final int kLen = Math.min(k0 + blockK, n) - k0;
+            final int kUpper = SPECIES.loopBound(kLen);
+
+            for (int i = 0; i < m; i++) {
+                int src = i * n + k0;
+                int dst = i * blockK;
+                System.arraycopy(aRaw, src, packB, dst, kLen);
+                int kk = 0;
+                for (; kk < kUpper; kk += step) {
+                    DoubleVector va = DoubleVector.fromArray(SPECIES, aRaw, src + kk);
+                    va.mul(DoubleVector.fromArray(SPECIES, d2, k0 + kk)).intoArray(packA, dst + kk);
+                }
+                for (; kk < kLen; kk++) packA[dst + kk] = aRaw[src + kk] * d2[k0 + kk];
+            }
+
+            IntStream range = IntStream.range(0, threads);
+            (threads > 1 ? range.parallel() : range).forEach(t -> {
+                // Equal-area split; boundaries stay multiples of blockSize
+                int r0 = (int) Math.round(m * Math.sqrt((double) t / threads) / blockSize) * blockSize;
+                int r1 = t == threads - 1 ? m
+                        : (int) Math.round(m * Math.sqrt((double) (t + 1) / threads) / blockSize) * blockSize;
+                for (int i0 = r0; i0 < r1; i0 += blockSize) {
+                    int iEnd = Math.min(i0 + blockSize, r1);
+                    for (int j0 = 0; j0 < iEnd; j0 += blockSize) {
+                        multiplyTile(packA, i0 * blockK, packB, j0 * blockK, mRaw, m, i0, j0,
+                                iEnd - i0, Math.min(j0 + blockSize, iEnd) - j0, kLen, step, blockK, j0 == i0);
+                    }
+                }
+            });
+        }
+
+        for (int i = 0; i < m; i++) {
+            mRaw[i * m + i] += reg;
         }
     }
 

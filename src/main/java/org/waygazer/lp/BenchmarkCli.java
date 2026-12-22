@@ -16,7 +16,7 @@ public class BenchmarkCli {
 
     public static void main(String[] args) throws IOException {
         String sizesArg = "20x60,50x150,100x300";
-        String solversArg = "karmarkar,basic_pd,mehrotra";
+        String solversArg = "affine,basic_pd,mehrotra";
         double density = 1.0;
         int runs = 5;
         int warmup = 20;
@@ -42,8 +42,9 @@ public class BenchmarkCli {
                     System.out.println("""
                             Usage: mvn exec:exec -Dexec.args="[options]"
                               --sizes <list>     Comma-separated mxn sizes (default: 20x60,50x150,100x300)
-                              --solvers <list>   Comma-separated solvers: karmarkar,basic_pd,mehrotra
-                                                 (default: karmarkar,basic_pd,mehrotra)
+                              --solvers <list>   Comma-separated solvers: affine,projective,basic_pd,mehrotra
+                                                 affine = affine scaling, projective = Karmarkar's projective method
+                                                 (default: affine,basic_pd,mehrotra)
                               --density <double> Non-zero fraction in A (default: 1.0)
                               --runs <int>       Timed runs per size (default: 5)
                               --warmup <int>     Warmup runs before timing (default: 20)
@@ -60,14 +61,21 @@ public class BenchmarkCli {
         }
 
         Set<String> enabledSolvers = parseSolvers(solversArg);
-        boolean runKarmarkar = enabledSolvers.contains("karmarkar");
+        for (String name : enabledSolvers) {
+            if (!java.util.List.of("affine", "projective", "basic_pd", "mehrotra").contains(name)) {
+                System.err.println("Ignoring unknown solver: " + name
+                        + (name.equals("karmarkar") ? " (renamed: use affine or projective)" : ""));
+            }
+        }
+        boolean runAffine = enabledSolvers.contains("affine");
         boolean runBasicPd = enabledSolvers.contains("basic_pd");
         boolean runMehrotra = enabledSolvers.contains("mehrotra");
+        boolean runProjective = enabledSolvers.contains("projective");
 
-        if (!runKarmarkar && !runBasicPd && !runMehrotra) {
+        if (!runAffine && !runBasicPd && !runMehrotra && !runProjective) {
             throw new IllegalArgumentException(
                     "No valid solvers selected in --solvers " + solversArg
-                            + " (valid: karmarkar, basic_pd, mehrotra)");
+                            + " (valid: affine, projective, basic_pd, mehrotra)");
         }
 
         String[] sizeTokens = sizesArg.split(",");
@@ -81,7 +89,7 @@ public class BenchmarkCli {
         List<IterationRecord> lastCsvRecords = new ArrayList<>();
         List<String> phaseRows = new ArrayList<>();
         List<String> solvers = enabledSolvers.stream()
-                .filter(s -> s.equals("karmarkar") || s.equals("basic_pd") || s.equals("mehrotra"))
+                .filter(s -> s.equals("affine") || s.equals("projective") || s.equals("basic_pd") || s.equals("mehrotra"))
                 .toList();
         // Objectives are compared with mehrotra when enabled, else with the first solver
         int ref = Math.max(0, solvers.indexOf("mehrotra"));
@@ -144,7 +152,7 @@ public class BenchmarkCli {
                 System.out.printf(Locale.ROOT, "%-10s | %-10s | %10s | %13.3f | %4d/%-4d | %12.1e%n",
                         label, solvers.get(i), formatAvgConvIter(iterSum[i], conv[i]), median(times[i]),
                         conv[i], runs, maxDiff[i]);
-                if (phases && !solvers.get(i).equals("karmarkar")) {
+                if (phases && (solvers.get(i).equals("basic_pd") || solvers.get(i).equals("mehrotra"))) {
                     phaseRows.add(phaseRows(label, solvers.get(i), stats[i], runs));
                 }
             }
@@ -185,7 +193,8 @@ public class BenchmarkCli {
 
     private static Result solve(String solver, StandardLP lp, int maxIter, double tol, boolean history) {
         return switch (solver) {
-            case "karmarkar" -> KarmarkarSolver.solveStandardForm(lp.A(), lp.b(), lp.c(), maxIter, tol, history);
+            case "affine" -> KarmarkarAffineSolver.solveStandardForm(lp.A(), lp.b(), lp.c(), maxIter, tol, history);
+            case "projective" -> KarmarkarProjectiveSolver.solve(lp.A(), lp.b(), lp.c(), maxIter, tol, history);
             case "basic_pd" -> PrimalDualLPSolver.solveBasicPD(lp.A(), lp.b(), lp.c(), maxIter, tol, history);
             case "mehrotra" -> PrimalDualLPSolver.solveMehrotra(lp.A(), lp.b(), lp.c(), maxIter, tol, history);
             default -> throw new IllegalArgumentException("Unknown solver: " + solver);
